@@ -1,7 +1,7 @@
 {
   "name": "@luckylillia-dev/plugin-chat-recorder",
   "version": "1.1.0",
-  "description": "跨协议聊天记录持久化插件，自动记录各协议端群聊/私聊消息与媒体元信息，提供可扩展多媒体下载服务及 Harness 查询工具",
+  "description": "跨协议自动保存群聊与私聊聊天记录到 SQLite，支持媒体下载及 Harness 检索查询",
   "author": "LuckyLilliaDev",
   "license": "GPL-2.0",
   "type": "module",
@@ -49,8 +49,8 @@
     "category": "tool",
     "icon": "assets/icon.svg",
     "description": {
-      "zh": "跨协议自动记录群聊与私聊消息及媒体元信息到内置 SQLite 数据库（兼容 NTQQ、QQ 官方机器人、Telegram、Discord、飞书、钉钉等全部协议），支持按平台自动处理媒体下载（含 NTQQ 自动替换 rkey）与可选本地落盘，并向 Harness 提供查询、检索和媒体读取工具",
-      "en": "Cross-protocol chat message and media metadata recorder backed by SQLite, with extensible platform-aware media downloading (including automatic NTQQ rkey refresh) and optional Harness tools"
+      "zh": "跨协议自动保存群聊与私聊聊天记录到 SQLite，支持媒体下载及 Harness 检索查询",
+      "en": "Cross-protocol SQLite chat history recorder with media downloading and Harness search tools"
     },
     "service": {
       "implements": [
