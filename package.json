@@ -74,5 +74,9 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/LuckyLilliaDev/lucky-lillia-plugin-chat-recorder.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   }
 }
