@@ -324,16 +324,16 @@ export class MediaManager {
       return parsed
     }
 
-    const http = this.ctx.get('http') as Http | undefined
+    const http = this.ctx.get('std:http') as Http | undefined
     const timeoutSignal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
     const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
-    const init: RequestInit = {
-      headers: source.headers,
-      signal: combined,
-    }
     const response = http
-      ? await http.fetch(source.url, init, source.direct ? { proxyAgent: '' } : undefined)
-      : await fetch(source.url, init)
+      ? await http(source.url, {
+          headers: source.headers,
+          signal: combined,
+          ...(source.direct ? { proxyAgent: '' } : {}),
+        })
+      : await fetch(source.url, { headers: source.headers, signal: combined })
     if (!response.ok) {
       const err = new Error(`下载媒体失败（HTTP ${response.status}）`) as Error & { status?: number }
       err.status = response.status

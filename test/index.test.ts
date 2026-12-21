@@ -94,12 +94,22 @@ async function setupEnv(config: Partial<plugin.Config> = {}) {
   const db = createMemoryDatabase()
   const tools = new Map<string, RegisteredTool>()
   app.ctx.provide('database' as any, db)
-  app.ctx.provide('tools' as any, {
-    register(def: RegisteredTool) {
+  const hostTools = app.ctx.get('tools' as any) as { register(def: RegisteredTool): () => void } | undefined
+  if (hostTools) {
+    const orig = hostTools.register.bind(hostTools)
+    vi.spyOn(hostTools, 'register').mockImplementation((def: RegisteredTool) => {
       tools.set(def.name, def)
-      return () => tools.delete(def.name)
-    },
-  })
+      const dispose = orig(def)
+      return () => { tools.delete(def.name); dispose() }
+    })
+  } else {
+    app.ctx.provide('tools' as any, {
+      register(def: RegisteredTool) {
+        tools.set(def.name, def)
+        return () => tools.delete(def.name)
+      },
+    })
+  }
   await app.ctx.plugin(plugin, config)
   await waitFor(() =>
     tools.has('chat_log_query')
@@ -323,7 +333,7 @@ describe('@luckylillia-dev/plugin-chat-recorder', () => {
 
     // First fetch with GRP1 returns 403 -> automatically forces rkey refresh -> succeeds with GRP2!
     const fetchedUrls: string[] = []
-    vi.spyOn(env.app.ctx.http, 'fetch').mockImplementation(async (url) => {
+    env.app.ctx.on('http/fetch', async (url) => {
       const s = String(url)
       fetchedUrls.push(s)
       if (s.includes('rkey=GRP1')) return new Response('expired', { status: 403 })

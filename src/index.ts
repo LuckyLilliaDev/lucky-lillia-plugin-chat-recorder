@@ -79,10 +79,7 @@ export function apply(ctx: Context, rawConfig?: Partial<Config>): void {
   }
 
   runPrune()
-  ctx.inject(['timer' as never], (scope) => {
-    const timer = (scope as any).timer ?? scope.get('timer' as never)
-    if (timer && typeof timer.setInterval === 'function') {
-      timer.setInterval(runPrune, PRUNE_INTERVAL_MS)
-    }
+  ctx.inject(['std:timer'], (scope) => {
+    scope.interval(runPrune, PRUNE_INTERVAL_MS)
   })
 }
