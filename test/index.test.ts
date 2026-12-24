@@ -1,3 +1,7 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { h } from '@luckylillia-dev/plugin-sdk'
 import { createTestApp, type TestApp } from '@luckylillia-dev/plugin-sdk/testing'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -114,7 +118,10 @@ async function setupEnv(config: Partial<plugin.Config> = {}) {
   await waitFor(() =>
     tools.has('chat_log_query')
     && tools.has('chat_log_search')
+    && tools.has('chat_log_context')
+    && tools.has('chat_log_stats')
     && tools.has('chat_log_channels')
+    && tools.has('chat_log_export')
     && tools.has('chat_log_media')
     && !!app.ctx.get('chatRecorder' as any),
   )
@@ -384,5 +391,252 @@ describe('@luckylillia-dev/plugin-chat-recorder', () => {
     expect(feishuMedia.filename).toContain('feishu-doc')
     expect(feishuMedia.buffer.equals(TINY_PNG)).toBe(true)
     disposeCustom()
+  })
+
+  it('counts and searches beyond 5000 records accurately on both real SQLite pushdown and fallback paths, with stats/context/export tools', async () => {
+    // 1. Real node:sqlite DatabaseSync fast path with 6,200 rows (> 5,000)
+    const sqliteDb = new DatabaseSync(':memory:')
+    cleanups.push(async () => { sqliteDb.close() })
+    sqliteDb.exec(`
+      CREATE TABLE \`${TABLE_NAME}\` (
+        \`id\` TEXT PRIMARY KEY,
+        \`botSid\` TEXT,
+        \`platform\` TEXT,
+        \`selfId\` TEXT,
+        \`channelId\` TEXT,
+        \`guildId\` TEXT,
+        \`guildName\` TEXT,
+        \`channelName\` TEXT,
+        \`scope\` TEXT,
+        \`isDirect\` INTEGER,
+        \`messageId\` TEXT,
+        \`senderId\` TEXT,
+        \`senderName\` TEXT,
+        \`senderRole\` TEXT,
+        \`isSelf\` INTEGER,
+        \`quoteId\` TEXT,
+        \`quoteText\` TEXT,
+        \`text\` TEXT,
+        \`hasMedia\` INTEGER,
+        \`mediaJson\` TEXT,
+        \`recalled\` INTEGER,
+        \`timestamp\` INTEGER
+      )
+    `)
+
+    const insertStmt = sqliteDb.prepare(`
+      INSERT INTO \`${TABLE_NAME}\` (
+        id, botSid, platform, selfId, channelId, guildId, guildName, channelName,
+        scope, isDirect, messageId, senderId, senderName, senderRole, isSelf,
+        quoteId, quoteText, text, hasMedia, mediaJson, recalled, timestamp
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+
+    const baseTs = new Date(2026, 11, 20, 10, 0, 0, 0).getTime()
+    sqliteDb.exec('BEGIN')
+    try {
+      // Oldest record in a quiet group (#1, far older than the latest 5000 rows)
+      insertStmt.run(
+        'ntqq:100::g-quiet::m0', 'ntqq:100', 'ntqq', '100', 'g-quiet', 'g-quiet', '冷门老群', '冷门老群',
+        'group', 0, 'm0', 'u-old', '老朋友', '', 0,
+        '', '', '最早的珍贵历史线索 合同编号A001', 0, '', 0, baseTs,
+      )
+      // 6,195 messages in busy group
+      for (let i = 1; i <= 6195; i++) {
+        const isSelf = i % 10 === 0 ? 1 : 0
+        const isRecalled = i === 100 || i === 200 ? 1 : 0
+        const isFile = i === 500 ? 1 : 0
+        const hasMedia = isFile || i % 100 === 0 ? 1 : 0
+        const mediaJson = isFile
+          ? JSON.stringify([{ index: 0, kind: 'file', name: 'spec.pdf' }])
+          : hasMedia
+            ? JSON.stringify([{ index: 0, kind: 'image', url: 'https://example.com/p.png' }])
+            : ''
+        const text = i === 500
+          ? '发一份需求文档 spec.pdf 大家看看'
+          : i === 501
+            ? '收到，我马上审一下这个需求文档'
+            : `日常消息 #${i}`
+        const quoteId = i === 501 ? 'm500' : ''
+        const quoteText = i === 501 ? '发一份需求文档 spec.pdf 大家看看' : ''
+        insertStmt.run(
+          `ntqq:100::g-busy::m${i}`, 'ntqq:100', 'ntqq', '100', 'g-busy', 'g-busy', '超级活跃群', '超级活跃群',
+          'group', 0, `m${i}`, isSelf ? '100' : `u${i % 5}`, isSelf ? 'Bot' : `群友${i % 5}`, i % 5 === 1 ? 'admin' : '', isSelf,
+          quoteId, quoteText, text, hasMedia, mediaJson, isRecalled, baseTs + i * 1000,
+        )
+      }
+      // 4 direct messages on telegram
+      for (let i = 1; i <= 4; i++) {
+        insertStmt.run(
+          `telegram:tg1::dm-1::tm${i}`, 'telegram:tg1', 'telegram', 'tg1', 'dm-1', '', '', '私聊对象',
+          'direct', 1, `tm${i}`, 'tg-u1', '小张', '', 0,
+          '', '', `私聊消息 ${i} 排除词测试${i === 2 ? ' ignoreme' : ''}`, 0, '', 0, baseTs + 86_400_000 + i * 1000,
+        )
+      }
+      sqliteDb.exec('COMMIT')
+    } catch (err) {
+      sqliteDb.exec('ROLLBACK')
+      throw err
+    }
+
+    const sqliteBackedDb = {
+      drivers: [{ db: sqliteDb }],
+      async prepared() {},
+      extend() {},
+      async upsert() {},
+      async get(table: string, query: Record<string, any> = {}, options: { limit?: number } = {}) {
+        const clauses: string[] = []
+        const params: unknown[] = []
+        for (const [k, v] of Object.entries(query)) {
+          if (v !== undefined && typeof v !== 'object') {
+            clauses.push(`\`${k}\` = ?`)
+            params.push(v)
+          }
+        }
+        const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+        const lim = options.limit ? `LIMIT ${options.limit}` : ''
+        return sqliteDb.prepare(`SELECT * FROM \`${table}\` ${where} ${lim}`).all(...params)
+      },
+      async set() {},
+      async remove() {},
+    }
+
+    const app = await createTestApp()
+    cleanups.push(() => app.dispose())
+    const tools = new Map<string, RegisteredTool>()
+    app.ctx.provide('database' as any, sqliteBackedDb)
+    const hostTools = app.ctx.get('tools' as any) as { register(def: RegisteredTool): () => void } | undefined
+    if (hostTools) {
+      const orig = hostTools.register.bind(hostTools)
+      vi.spyOn(hostTools, 'register').mockImplementation((def: RegisteredTool) => {
+        tools.set(def.name, def)
+        const dispose = orig(def)
+        return () => { tools.delete(def.name); dispose() }
+      })
+    } else {
+      app.ctx.provide('tools' as any, {
+        register(def: RegisteredTool) {
+          tools.set(def.name, def)
+          return () => tools.delete(def.name)
+        },
+      })
+    }
+    await app.ctx.plugin(plugin, {})
+    await waitFor(() => tools.has('chat_log_stats') && tools.has('chat_log_context') && tools.has('chat_log_export'))
+
+    const workspace = mkdtempSync(path.join(os.tmpdir(), 'llbot-chat-export-'))
+    cleanups.push(async () => rmSync(workspace, { recursive: true, force: true }))
+    const call = { session: { chat: 'ntqq:100/g-busy', workspace }, signal: new AbortController().signal, progress: vi.fn() }
+
+    // chat_log_stats: exact full-table count = 6,200 (breaks 5,000 cap!)
+    const globalStats = await tools.get('chat_log_stats')!.execute({ groupBy: 'platform' }, call)
+    expect(globalStats.isError).toBeFalsy()
+    expect(globalStats.content).toContain('总消息数：6200 条')
+    expect(globalStats.content).toContain('涉及频道：3 个')
+    expect(globalStats.content).toContain('已撤回：2 条')
+    expect(globalStats.content).toContain('ntqq：6196 条')
+    expect(globalStats.content).toContain('telegram：4 条')
+
+    // chat_log_stats: groupBy day / hour / speaker with includeSelf=false
+    const dayStats = await tools.get('chat_log_stats')!.execute({ groupBy: 'day' }, call)
+    expect(dayStats.content).toContain('2026-12-20')
+    expect(dayStats.content).toContain('2026-12-21')
+    const speakerStats = await tools.get('chat_log_stats')!.execute({ channelId: 'current', includeSelf: false, groupBy: 'speaker' }, call)
+    expect(speakerStats.content).not.toContain('Bot')
+    expect(speakerStats.content).toContain('群友1')
+
+    // chat_log_channels: quiet old group beyond 5000 rows is NOT lost, and keyword search works
+    const quietSearch = await tools.get('chat_log_channels')!.execute({ keyword: '冷门' }, call)
+    expect(quietSearch.content).toContain('g-quiet (冷门老群)')
+    expect(quietSearch.content).toContain('共 1 条')
+    const byCount = await tools.get('chat_log_channels')!.execute({ sortBy: 'count' }, call)
+    expect(byCount.content).toContain('g-busy (超级活跃群) | 群聊 | 共 6195 条')
+
+    // chat_log_search: finds record #0 beyond 5000 rows + supports matchMode='any' & excludeKeyword
+    const oldHit = await tools.get('chat_log_search')!.execute({ keyword: '合同编号A001', channelId: '*' }, call)
+    expect(oldHit.content).toContain('共命中 1 条')
+    expect(oldHit.content).toContain('老朋友')
+
+    const anyExclude = await tools.get('chat_log_search')!.execute({
+      keyword: '私聊消息 合同编号A001',
+      matchMode: 'any',
+      excludeKeyword: 'ignoreme',
+      bot: '*',
+      channelId: '*',
+    }, call)
+    expect(anyExclude.content).toContain('共命中 4 条')
+    expect(anyExclude.content).not.toContain('ignoreme')
+
+    // chat_log_query: mediaKind='file', onlyRecalled=true, order='asc'
+    const fileQuery = await tools.get('chat_log_query')!.execute({ mediaKind: 'file' }, call)
+    expect(fileQuery.content).toContain('共匹配 1 条')
+    expect(fileQuery.content).toContain('spec.pdf')
+
+    const recalledQuery = await tools.get('chat_log_query')!.execute({ onlyRecalled: true }, call)
+    expect(recalledQuery.content).toContain('共匹配 2 条')
+
+    const ascQuery = await tools.get('chat_log_query')!.execute({ order: 'asc', limit: 2 }, call)
+    expect(ascQuery.content).toContain('日常消息 #1')
+    expect(ascQuery.content).toContain('日常消息 #2')
+    expect(ascQuery.content).toContain('可传 after 继续往后翻页')
+
+    // chat_log_context: fetches surrounding messages and expands quoted original message
+    const ctxRes = await tools.get('chat_log_context')!.execute({ recordId: 'ntqq:100::g-busy::m501', before: 2, after: 2 }, call)
+    expect(ctxRes.content).toContain('被引用原消息')
+    expect(ctxRes.content).toContain('> ')
+    expect(ctxRes.content).toContain('日常消息 #499')
+    expect(ctxRes.content).toContain('日常消息 #503')
+
+    // chat_log_export: exports to workspace and blocks path traversal
+    const badExport = await tools.get('chat_log_export')!.execute({ savePath: '../escape.txt' }, call)
+    expect(badExport.isError).toBe(true)
+
+    const okExport = await tools.get('chat_log_export')!.execute({
+      savePath: 'exports/dm.jsonl',
+      format: 'jsonl',
+      bot: 'telegram:tg1',
+      channelId: 'dm-1',
+    }, call)
+    expect(okExport.isError).toBeFalsy()
+    expect(okExport.content).toContain('已导出 4 条聊天记录')
+    const exportedLines = readFileSync(path.join(workspace, 'exports/dm.jsonl'), 'utf8').trim().split('\n')
+    expect(exportedLines).toHaveLength(4)
+    expect(JSON.parse(exportedLines[0]).text).toContain('私聊消息 1')
+
+    // 2. Fallback in-memory database also counts > 5,000 rows without capping at 5,000
+    const memEnv = await setupEnv()
+    const batch: ChatRecordRow[] = []
+    for (let i = 0; i < 5200; i++) {
+      batch.push({
+        id: `ntqq:1::g1::m${i}`,
+        botSid: 'ntqq:1',
+        platform: 'ntqq',
+        selfId: '1',
+        channelId: 'g1',
+        guildId: 'g1',
+        guildName: '大群',
+        channelName: '大群',
+        scope: 'group',
+        isDirect: false,
+        messageId: `m${i}`,
+        senderId: 'u1',
+        senderName: '甲',
+        senderRole: '',
+        isSelf: false,
+        quoteId: '',
+        quoteText: '',
+        text: `msg ${i}`,
+        hasMedia: false,
+        mediaJson: '',
+        recalled: false,
+        timestamp: 1_700_000_000_000 + i * 1000,
+      })
+    }
+    await memEnv.db.upsert(TABLE_NAME, batch)
+    const memStats = await memEnv.tools.get('chat_log_stats')!.execute(
+      {},
+      { session: { chat: 'ntqq:1/g1' }, signal: new AbortController().signal, progress: vi.fn() },
+    )
+    expect(memStats.content).toContain('总消息数：5200 条')
   })
 })
