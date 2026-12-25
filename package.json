@@ -1,6 +1,6 @@
 {
   "name": "@luckylillia-dev/plugin-chat-recorder",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "跨协议自动保存群聊与私聊聊天记录到 SQLite，支持媒体下载及 Harness 检索查询",
   "author": "LuckyLilliaDev",
   "license": "GPL-2.0",
